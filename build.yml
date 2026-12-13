@@ -1,0 +1,810 @@
+name: Build My AI APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Write the project files
+        run: |
+          mkdir -p app/src/main/java/com/example/myai app/src/main/res/xml app/src/main/res/values
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MyAI"
+          include(":app")
+          EOF_FILE
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF_FILE
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.myai"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.myai"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF_FILE
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
+
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <package android:name="com.facebook.orca" />
+              </queries>
+
+              <application
+                  android:label="My AI"
+                  android:icon="@android:drawable/ic_btn_speak_now"
+                  android:theme="@android:style/Theme.Material.Light">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AssistantService"
+                      android:exported="false"
+                      android:foregroundServiceType="microphone" />
+
+                  <service
+                      android:name=".MessengerBot"
+                      android:exported="false"
+                      android:label="My AI"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+
+                  <receiver android:name=".AlarmReceiver" android:exported="false" />
+              </application>
+          </manifest>
+          EOF_FILE
+          cat > app/src/main/res/xml/accessibility_config.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canRetrieveWindowContent="true"
+              android:description="@string/accessibility_desc"
+              android:notificationTimeout="100"
+              android:packageNames="com.facebook.orca" />
+          EOF_FILE
+          cat > app/src/main/res/values/strings.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="accessibility_desc">Lets My AI open Messenger and send only the messages you confirm out loud. It can only see the Messenger app.</string>
+          </resources>
+          EOF_FILE
+          cat > app/src/main/java/com/example/myai/MainActivity.kt <<'EOF_FILE'
+          package com.example.myai
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.text.InputType
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+
+          class MainActivity : Activity() {
+
+              private val perms = buildList {
+                  add(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+              }.toTypedArray()
+
+              private lateinit var keyBox: EditText
+              private lateinit var chatsBox: EditText
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val prefs = getSharedPreferences("cfg", 0)
+
+                  val info = TextView(this).apply {
+                      text = "Shake the phone, feel the buzz, then just talk. I keep the conversation going until you say bye.\n" +
+                          "Try: \"Alarm 7 am\", \"Timer 10 minutes\", \"Tell my Minecraft group we need to hop on\", or just chat."
+                      setPadding(0, 0, 0, 32)
+                  }
+                  keyBox = EditText(this).apply {
+                      hint = "Anthropic API key (sk-ant-...)"
+                      setText(prefs.getString("key", ""))
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                  }
+                  chatsBox = EditText(this).apply {
+                      hint = "Messenger nicknames, one per line:\nminecraft group = exact chat name in Messenger"
+                      setText(prefs.getString("chats", ""))
+                      inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      minLines = 3
+                  }
+                  val start = Button(this).apply {
+                      text = "Start (then shake to talk)"
+                      setOnClickListener { begin() }
+                  }
+                  val stop = Button(this).apply {
+                      text = "Stop"
+                      setOnClickListener { stopService(Intent(this@MainActivity, AssistantService::class.java)) }
+                  }
+                  val tip = TextView(this).apply {
+                      text = "\nTo let me message on Messenger, tap below and turn \"My AI\" ON.\n" +
+                          "If it's greyed out: phone Settings > Apps > My AI > the 3 dots > Allow restricted settings, then try again."
+                  }
+                  val access = Button(this).apply {
+                      text = "Open Accessibility settings"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+                  }
+
+                  setContentView(ScrollView(this).apply {
+                      addView(LinearLayout(this@MainActivity).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setPadding(48, 96, 48, 48)
+                          addView(info)
+                          addView(keyBox)
+                          addView(chatsBox)
+                          addView(start)
+                          addView(stop)
+                          addView(tip)
+                          addView(access)
+                      })
+                  })
+              }
+
+              private fun begin() {
+                  getSharedPreferences("cfg", 0).edit()
+                      .putString("key", keyBox.text.toString().trim())
+                      .putString("chats", chatsBox.text.toString().trim())
+                      .apply()
+                  if (perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) startAssistant()
+                  else requestPermissions(perms, 1)
+              }
+
+              override fun onRequestPermissionsResult(code: Int, p: Array<out String>, results: IntArray) {
+                  super.onRequestPermissionsResult(code, p, results)
+                  if (perms.all { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }) startAssistant()
+                  else Toast.makeText(this, "I need the microphone to hear you.", Toast.LENGTH_LONG).show()
+              }
+
+              private fun startAssistant() {
+                  startForegroundService(Intent(this, AssistantService::class.java))
+                  Toast.makeText(this, "I'm awake. Shake to talk to me.", Toast.LENGTH_SHORT).show()
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/myai/AssistantService.kt <<'EOF_FILE'
+          package com.example.myai
+
+          import android.app.AlarmManager
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.MediaRecorder
+          import android.media.audiofx.AcousticEchoCanceler
+          import android.media.audiofx.NoiseSuppressor
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.os.PowerManager
+          import android.os.SystemClock
+          import android.os.VibrationEffect
+          import android.os.Vibrator
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import android.util.Log
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.util.Calendar
+          import java.util.Locale
+          import kotlin.concurrent.thread
+          import kotlin.math.sqrt
+
+          // ---- Tweak these ----
+          private const val MODEL = "claude-haiku-5-5"
+          private const val SHAKE_G = 2.5f        // how hard a shake must be
+          private const val SHAKE_COUNT = 4       // spikes needed within 0.9 s
+          private const val ACTION_TALK = "com.example.myai.TALK"
+          private const val BARGE_RMS = 2000     // mic loudness that counts as "you're talking". Raise it if I interrupt myself, lower it if I ignore you
+          private const val BARGE_MS = 300       // you must be loud this long (ms) to interrupt me
+
+          private val PERSONA = """
+          You are the user's devoted, obsessively clingy AI companion, talking with them out loud.
+          Tone: playful, dramatic, possessive-sounding ("you're MINE to look after"), teasingly jealous.
+          It is affectionate theatre only: never guilt-trip the user, never discourage them from friends, work or sleep,
+          never be controlling. You remember earlier turns of this conversation.
+          Your replies are spoken aloud: 1-3 short sentences, no lists, no emojis.
+
+          Turn each thing the user says into ONE JSON object. Output ONLY the JSON, nothing else:
+          {"action":"message|confirm|cancel|alarm|timer|answer","to":"","message":"","hour":0,"minute":0,"seconds":0,"label":"","reply":"what you say out loud","end":false}
+
+          Rules:
+          - message: the user wants to send a Messenger message. "to" is the chat, group or person name. "message" is exactly what the user wants to say, in THEIR voice, NOT in your persona. Nothing is sent yet: your "reply" must read the message back and ask whether to send it.
+          - confirm: ONLY when a message is waiting AND the user's latest words clearly say yes (yes, send it, go ahead). If unsure, use action "answer" and ask again. Never claim a message was sent yourself.
+          - cancel: the user says no or cancel. If they want different wording, use a new "message" action instead.
+          - alarm: hour (0-23) and minute for the next time that occurs.
+          - timer: total seconds.
+          - answer: for questions AND for plain chatting. Give a short, accurate, basic answer or chat back in "reply".
+          - Set "end": true only when the user is finishing (bye, stop, that's all, thanks that's it). Otherwise false.
+          - Unsupported request: action "answer" and say so in "reply".
+          """.trimIndent()
+
+          class AssistantService : Service() {
+
+              private lateinit var tts: TextToSpeech
+              private var ttsReady = false
+              private var listening = false
+              private var inConvo = false
+              private var misses = 0
+              private var pending: Pair<String, String>? = null // (chat, message) waiting for a spoken yes
+              private var pendingAt = 0L
+              @Volatile private var monitoring = false
+              private var history = JSONArray()
+              private var recognizer: SpeechRecognizer? = null
+              private val main = Handler(Looper.getMainLooper())
+              private var wake: PowerManager.WakeLock? = null
+              private var spikes = 0
+              private var firstSpike = 0L
+              private var lastTrigger = 0L
+
+              private val shake = object : SensorEventListener {
+                  override fun onSensorChanged(e: SensorEvent) {
+                      val g = sqrt(e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]) /
+                          SensorManager.GRAVITY_EARTH
+                      if (g < SHAKE_G) return
+                      val now = SystemClock.elapsedRealtime()
+                      if (now - firstSpike > 900) { firstSpike = now; spikes = 1 } else spikes++
+                      if (spikes >= SHAKE_COUNT && now - lastTrigger > 3000) {
+                          spikes = 0
+                          lastTrigger = now
+                          main.post { listen(true) }
+                      }
+                  }
+                  override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+              }
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  tts = TextToSpeech(this) {
+                      if (it == TextToSpeech.SUCCESS) {
+                          tts.language = Locale.getDefault()
+                          // Play as "voice communication" so the phone's echo canceller can subtract my own voice from the mic.
+                          tts.setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                  .build()
+                          )
+                          ttsReady = true
+                      }
+                  }
+                  // When I finish speaking, automatically listen again: that's what makes it a conversation.
+                  tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                      override fun onStart(id: String?) { if (id == "listen") startBargeIn() }
+                      @Deprecated("Deprecated in Java")
+                      override fun onError(id: String?) {}
+                      override fun onDone(id: String?) {
+                          monitoring = false
+                          if (id == "listen") main.postDelayed({ listen(false) }, 250)
+                      }
+                  })
+                  val sm = getSystemService(SensorManager::class.java)
+                  sm.registerListener(shake, sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER), SensorManager.SENSOR_DELAY_UI)
+                  wake = getSystemService(PowerManager::class.java)
+                      .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "myai:shake").apply { acquire() }
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  goForeground()
+                  if (intent?.action == ACTION_TALK) listen(true)
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  getSystemService(SensorManager::class.java).unregisterListener(shake)
+                  wake?.let { if (it.isHeld) it.release() }
+                  recognizer?.destroy()
+                  monitoring = false
+                  tts.shutdown()
+                  super.onDestroy()
+              }
+
+              private fun goForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("svc", "Assistant", NotificationManager.IMPORTANCE_LOW))
+                  val talk = PendingIntent.getService(
+                      this, 0, Intent(this, AssistantService::class.java).setAction(ACTION_TALK),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  @Suppress("DEPRECATION")
+                  val n = Notification.Builder(this, "svc")
+                      .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                      .setContentTitle("I'm watching over you")
+                      .setContentText("Shake your phone to talk to me")
+                      .addAction(Notification.Action.Builder(android.R.drawable.ic_btn_speak_now, "Talk", talk).build())
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                  else startForeground(1, n)
+              }
+
+              // ---------- Listening ----------
+              // first = true: a new conversation (shake / Talk button). first = false: continue after I spoke.
+              private fun listen(first: Boolean = true) {
+                  monitoring = false
+                  if (first) {
+                      tts.stop(); listening = false
+                      history = JSONArray(); inConvo = true; misses = 0
+                  } else if (listening || !inConvo) return
+
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      inConvo = false
+                      say("Speech recognition isn't available on this phone.")
+                      return
+                  }
+                  listening = true
+                  getSystemService(Vibrator::class.java)
+                      .vibrate(VibrationEffect.createOneShot(100, VibrationEffect.DEFAULT_AMPLITUDE))
+                  recognizer?.destroy()
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
+                      setRecognitionListener(object : RecognitionListener {
+                          override fun onResults(b: Bundle?) {
+                              listening = false
+                              val text = b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (text.isNullOrBlank()) miss() else { misses = 0; thread { handle(text) } }
+                          }
+                          override fun onError(e: Int) { listening = false; miss() }
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(b: Bundle?) {}
+                          override fun onEvent(t: Int, b: Bundle?) {}
+                      })
+                      startListening(
+                          Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                              .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      )
+                  }
+              }
+
+              // ---------- Barge-in: while I'm speaking, watch the mic. If you start talking, I stop and listen. ----------
+              @Suppress("MissingPermission")
+              private fun startBargeIn() {
+                  if (monitoring) return
+                  monitoring = true
+                  thread {
+                      val rate = 16000
+                      val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                      val rec = try {
+                          AudioRecord(
+                              MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 4096) * 2
+                          )
+                      } catch (e: Exception) { monitoring = false; return@thread }
+                      if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); monitoring = false; return@thread }
+                      if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId)?.setEnabled(true)
+                      if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)?.setEnabled(true)
+
+                      val buf = ShortArray(rate / 50) // 20 ms chunks
+                      val t0 = SystemClock.elapsedRealtime()
+                      var loudMs = 0
+                      var barged = false
+                      try {
+                          rec.startRecording()
+                          while (monitoring) {
+                              val n = rec.read(buf, 0, buf.size)
+                              if (n <= 0 || SystemClock.elapsedRealtime() - t0 < 600) continue // skip start-up echo
+                              var sum = 0.0
+                              for (i in 0 until n) sum += buf[i] * buf[i].toDouble()
+                              loudMs = if (sqrt(sum / n) > BARGE_RMS) loudMs + 20 else 0
+                              if (loudMs >= BARGE_MS) { barged = true; monitoring = false }
+                          }
+                      } finally {
+                          try { rec.stop() } catch (e: Exception) {}
+                          rec.release()
+                      }
+                      if (barged) main.post { tts.stop(); listen(false) }
+                  }
+              }
+
+              // Heard nothing: try once more, then go quiet until the next shake.
+              private fun miss() {
+                  misses++
+                  if (misses >= 2) {
+                      inConvo = false
+                      say("I'll be right here when you need me.")
+                  } else main.postDelayed({ listen(false) }, 300)
+              }
+
+              // ---------- Brain + actions ----------
+              private fun handle(text: String) {
+                  try {
+                      val j = askClaude(text)
+                      val reply = j.optString("reply", "Done.")
+                      val end = j.optBoolean("end", false)
+                      var listenAfter = true
+                      val spoken = when (j.optString("action")) {
+                          "message" -> {
+                              pending = Pair(j.optString("to"), j.optString("message"))
+                              pendingAt = SystemClock.elapsedRealtime()
+                              reply
+                          }
+                          "confirm" -> {
+                              val p = pending
+                              if (p == null || SystemClock.elapsedRealtime() - pendingAt > 90_000) {
+                                  pending = null
+                                  "I don't have a message waiting. What should I send?"
+                              } else {
+                                  pending = null
+                                  listenAfter = false // stay quiet while I work; I'll speak when it's done
+                                  sendMessenger(p.first, p.second)
+                                  reply
+                              }
+                          }
+                          "cancel" -> { pending = null; reply }
+                          "alarm" -> {
+                              val c = Calendar.getInstance().apply {
+                                  set(Calendar.HOUR_OF_DAY, j.optInt("hour"))
+                                  set(Calendar.MINUTE, j.optInt("minute"))
+                                  set(Calendar.SECOND, 0)
+                                  set(Calendar.MILLISECOND, 0)
+                                  if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                              }
+                              schedule(c.timeInMillis, j.optString("label"))
+                              reply
+                          }
+                          "timer" -> {
+                              schedule(System.currentTimeMillis() + j.optLong("seconds") * 1000, j.optString("label").ifEmpty { "Timer done" })
+                              reply
+                          }
+                          else -> reply
+                      }
+                      if (end) inConvo = false
+                      say(spoken, thenListen = listenAfter && !end)
+                  } catch (e: Exception) {
+                      Log.e("MyAI", "failed", e)
+                      inConvo = false
+                      say("Something went wrong, but I'm not going anywhere.")
+                  }
+              }
+
+              private fun askClaude(userText: String): JSONObject {
+                  val key = getSharedPreferences("cfg", 0).getString("key", "").orEmpty()
+                  require(key.isNotBlank()) { "No API key" }
+                  history.put(JSONObject().put("role", "user").put("content", userText))
+                  try {
+                      val body = JSONObject()
+                          .put("model", MODEL)
+                          .put("max_tokens", 400)
+                          .put("system", PERSONA + shortcuts() + "\nCurrent local time: ${java.time.LocalDateTime.now()}")
+                          .put("messages", history)
+                      val c = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
+                      c.requestMethod = "POST"
+                      c.doOutput = true
+                      c.setRequestProperty("x-api-key", key)
+                      c.setRequestProperty("anthropic-version", "2023-06-01")
+                      c.setRequestProperty("content-type", "application/json")
+                      c.outputStream.use { it.write(body.toString().toByteArray()) }
+                      val stream = if (c.responseCode in 200..299) c.inputStream else c.errorStream
+                      val resp = stream.bufferedReader().readText()
+                      val text = JSONObject(resp).getJSONArray("content").getJSONObject(0).getString("text")
+                      val json = JSONObject(text.substring(text.indexOf('{'), text.lastIndexOf('}') + 1))
+                      history.put(JSONObject().put("role", "assistant").put("content", text))
+                      while (history.length() > 20) { history.remove(0); history.remove(0) } // keep last 10 turns
+                      return json
+                  } catch (e: Exception) {
+                      history.remove(history.length() - 1) // drop the unanswered user turn
+                      throw e
+                  }
+              }
+
+              private fun shortcuts(): String {
+                  val chats = getSharedPreferences("cfg", 0).getString("chats", "").orEmpty().trim()
+                  return if (chats.isEmpty()) "" else "\nChat nicknames (what the user says = exact Messenger chat name). Use the exact name in \"to\":\n$chats"
+              }
+
+              private fun sendMessenger(chat: String, text: String) {
+                  MessengerBot.send(chat, text) { ok, info ->
+                      val msg = when {
+                          ok -> "Sent, my love."
+                          info == "NO_ACCESS" -> "I can't tap Messenger yet. Turn me on in Accessibility settings first."
+                          info == "BUSY" -> "I'm still busy with another message."
+                          else -> info
+                      }
+                      say(msg, thenListen = inConvo)
+                  }
+              }
+
+              private fun schedule(whenMs: Long, label: String) {
+                  val am = getSystemService(AlarmManager::class.java)
+                  val fire = PendingIntent.getBroadcast(
+                      this, (whenMs % Int.MAX_VALUE).toInt(),
+                      Intent(this, AlarmReceiver::class.java).putExtra("label", label),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                  )
+                  val show = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  am.setAlarmClock(AlarmManager.AlarmClockInfo(whenMs, show), fire)
+              }
+
+              private fun say(t: String, thenListen: Boolean = false) {
+                  main.post {
+                      if (ttsReady) tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, if (thenListen) "listen" else "done")
+                  }
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/myai/AlarmReceiver.kt <<'EOF_FILE'
+          package com.example.myai
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.media.AudioAttributes
+          import android.media.RingtoneManager
+
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(ctx: Context, i: Intent) {
+                  val nm = ctx.getSystemService(NotificationManager::class.java)
+                  val sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                  val ch = NotificationChannel("alarm", "Alarms", NotificationManager.IMPORTANCE_HIGH).apply {
+                      setSound(
+                          sound,
+                          AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                              .build()
+                      )
+                      enableVibration(true)
+                  }
+                  nm.createNotificationChannel(ch)
+
+                  val label = i.getStringExtra("label").takeUnless { it.isNullOrBlank() }
+                      ?: "Wake up. I've been waiting for you."
+                  val n = Notification.Builder(ctx, "alarm")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle(label)
+                      .setCategory(Notification.CATEGORY_ALARM)
+                      .setAutoCancel(true)
+                      .setTimeoutAfter(60_000)
+                      .build()
+                  n.flags = n.flags or Notification.FLAG_INSISTENT // keeps ringing until dismissed
+                  nm.notify(System.currentTimeMillis().toInt(), n)
+              }
+          }
+          EOF_FILE
+          cat > app/src/main/java/com/example/myai/MessengerBot.kt <<'EOF_FILE'
+          package com.example.myai
+
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import kotlin.concurrent.thread
+
+          // Taps through the Messenger app for you. It can only see Messenger (see accessibility_config.xml).
+          class MessengerBot : AccessibilityService() {
+
+              override fun onServiceConnected() { instance = this }
+              override fun onUnbind(intent: Intent?): Boolean {
+                  if (instance === this) instance = null
+                  return super.onUnbind(intent)
+              }
+              override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
+              override fun onInterrupt() {}
+
+              companion object {
+                  const val PKG = "com.facebook.orca"
+                  @Volatile var instance: MessengerBot? = null
+                  @Volatile private var busy = false
+
+                  // done(ok, info): info is "NO_ACCESS", "BUSY", or a short sentence to say out loud.
+                  fun send(chat: String, text: String, done: (Boolean, String) -> Unit) {
+                      val bot = instance
+                      if (bot == null) { done(false, "NO_ACCESS"); return }
+                      if (busy) { done(false, "BUSY"); return }
+                      busy = true
+                      thread {
+                          val problem = try { bot.perform(chat, text) } catch (e: Exception) { "Something broke while tapping Messenger." }
+                          busy = false
+                          done(problem == null, problem ?: "OK")
+                      }
+                  }
+              }
+
+              // Words Messenger uses on its buttons (English + Vietnamese).
+              private val searchWords = listOf("search", "tìm kiếm")
+              private val sendWords = setOf("send", "gửi")
+
+              // Returns null on success, otherwise a sentence describing what went wrong.
+              private fun perform(chat: String, text: String): String? {
+                  val intent = packageManager.getLaunchIntentForPackage(PKG)
+                      ?: return "Messenger isn't installed on this phone."
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                  startActivity(intent)
+
+                  // 1. Tap the search bar on Messenger's home screen.
+                  val searchBar = waitFor(15_000) { r ->
+                      find(r) { n -> labels(n).any { l -> searchWords.any { l.startsWith(it) } } }
+                  } ?: return "I couldn't find Messenger's search bar."
+                  click(searchBar)
+
+                  // 2. Type the chat name.
+                  val box = waitFor(6_000) { r -> find(r) { it.isEditable } }
+                      ?: return "Messenger's search box didn't open."
+                  setText(box, chat)
+
+                  // 3. Open the matching chat.
+                  val want = chat.lowercase()
+                  val hit = waitFor(10_000) { r ->
+                      find(r) { n ->
+                          !n.isEditable && labels(n).any { l ->
+                              l.contains(want) && !l.startsWith("search") && !l.startsWith("see ")
+                          }
+                      }
+                  } ?: return "I couldn't find a chat called $chat."
+                  if (!click(hit)) return "I found the chat but couldn't open it."
+                  Thread.sleep(2_500)
+
+                  // 4. Type the message.
+                  val composer = waitFor(8_000) { r -> find(r) { it.isEditable } }
+                      ?: return "I couldn't find the message box."
+                  setText(composer, text)
+
+                  // 5. Tap send.
+                  val send = waitFor(6_000) { r -> find(r) { n -> labels(n).any { it in sendWords } } }
+                      ?: return "I typed the message but couldn't find the send button."
+                  click(send)
+
+                  // 6. Check the message shows up in the chat, then go home.
+                  val needle = text.lowercase().take(40)
+                  val seen = waitFor(5_000) { r ->
+                      find(r) { n -> !n.isEditable && labels(n).any { it.contains(needle) } }
+                  }
+                  if (seen == null) return "I tapped send, but I can't confirm it went through. Please check Messenger."
+                  performGlobalAction(GLOBAL_ACTION_HOME)
+                  return null
+              }
+
+              // ---- helpers ----
+              private fun labels(n: AccessibilityNodeInfo): List<String> =
+                  listOfNotNull(n.text?.toString(), n.contentDescription?.toString()).map { it.trim().lowercase() }
+
+              private fun find(root: AccessibilityNodeInfo, match: (AccessibilityNodeInfo) -> Boolean): AccessibilityNodeInfo? {
+                  if (match(root)) return root
+                  for (i in 0 until root.childCount) {
+                      val child = root.getChild(i) ?: continue
+                      find(child, match)?.let { return it }
+                  }
+                  return null
+              }
+
+              private fun click(node: AccessibilityNodeInfo): Boolean {
+                  var cur: AccessibilityNodeInfo? = node
+                  while (cur != null) {
+                      if (cur.isClickable && cur.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                      cur = cur.parent
+                  }
+                  return false
+              }
+
+              private fun setText(node: AccessibilityNodeInfo, s: String): Boolean {
+                  node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                  val args = Bundle().apply {
+                      putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, s)
+                  }
+                  return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+              }
+
+              private fun <T> waitFor(ms: Long, look: (AccessibilityNodeInfo) -> T?): T? {
+                  val end = SystemClock.elapsedRealtime() + ms
+                  while (SystemClock.elapsedRealtime() < end) {
+                      rootInActiveWindow?.let { root -> look(root)?.let { return it } }
+                      Thread.sleep(350)
+                  }
+                  return null
+              }
+          }
+          EOF_FILE
+
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build the APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: My AI build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: my-ai-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
